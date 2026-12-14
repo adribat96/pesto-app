@@ -683,6 +683,50 @@ pub fn run_plugin(
     }
     run_command(command, program, args, None, cancel, None)
 }
+fn poll_pipe(pipe: &impl std::os::fd::AsRawFd, events: libc::c_short) -> libc::pollfd {
+    libc::pollfd {
+        fd: pipe.as_raw_fd(),
+        events,
+        revents: 0,
+    }
+}
+fn nonblocking(fd: std::os::fd::RawFd) -> Result<(), String> {
+    // SAFETY: the caller owns this open pipe and both commands use integer flags.
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags < 0 || libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
+            return Err(format!(
+                "Cannot configure command pipe: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+    }
+    Ok(())
+}
+fn retry_io(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+    )
+}
+fn read_pipe(
+    fd: &mut libc::pollfd,
+    pipe: &mut impl Read,
+    bytes: &mut Vec<u8>,
+) -> Result<(), String> {
+    if fd.revents == 0 {
+        return Ok(());
+    }
+    let mut buffer = [0; 16384];
+    match pipe.read(&mut buffer) {
+        Ok(0) => fd.fd = -1, // poll ignores negative descriptors after EOF.
+        Ok(n) => bytes.extend_from_slice(&buffer[..n]),
+        Err(e) if retry_io(&e) => {}
+        Err(e) => return Err(format!("Cannot read command output: {e}")),
+    }
+    Ok(())
+}
+
 fn run_command(
     mut command: Command,
     program: &str,
@@ -703,60 +747,87 @@ fn run_command(
         .map_err(|e| format!("Cannot start {program}: {e}"))?;
     let mut stdout = child.stdout.take().unwrap();
     let mut stderr = child.stderr.take().unwrap();
-    let out = thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let _ = stdout.read_to_end(&mut bytes);
-        String::from_utf8_lossy(&bytes).into_owned()
-    });
-    let err = thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let _ = stderr.read_to_end(&mut bytes);
-        String::from_utf8_lossy(&bytes).into_owned()
-    });
-    // A child can stop reading at any point. Keep the supervisor free to stop it.
-    // Taking stdin even without input closes the pipe immediately in that case.
-    let writer = child
-        .stdin
-        .take()
-        .zip(input)
-        .map(|(mut stdin, text)| thread::spawn(move || stdin.write_all(text.as_bytes())));
-    let status = loop {
-        let status = child
-            .try_wait()
-            .map_err(|e| format!("Cannot wait for {program}: {e}"))?;
-        // A descendant can hold a pipe open after the direct child exits. Keep
-        // checking the deadline until all the pipe workers can be joined.
-        if let Some(status) = status {
-            if out.is_finished()
-                && err.is_finished()
-                && writer.as_ref().is_none_or(|w| w.is_finished())
+    // Own all three pipes here so no detached worker can outlive the deadline.
+    let mut stdin = child.stdin.take();
+    let mut remaining = input.as_deref().unwrap_or_default().as_bytes();
+    let mut fds = [
+        poll_pipe(stdin.as_ref().unwrap(), libc::POLLOUT),
+        poll_pipe(&stdout, libc::POLLIN),
+        poll_pipe(&stderr, libc::POLLIN),
+    ];
+    let mut write_error = None;
+    let (mut output, mut errors) = (Vec::new(), Vec::new());
+    let result = (|| {
+        for fd in &fds {
+            nonblocking(fd.fd)?;
+        }
+        loop {
+            let status = child
+                .try_wait()
+                .map_err(|e| format!("Cannot wait for {program}: {e}"))?;
+            if let Some(status) = status {
+                // Do not feed any more input to a descendant of an exited command.
+                stdin = None;
+                if fds[1].fd < 0 && fds[2].fd < 0 {
+                    return Ok(status);
+                }
+            }
+            if cancel.load(Ordering::Relaxed) {
+                return Err("cancelled".into());
+            }
+            if start.elapsed().as_secs() >= timeout {
+                return Err(format!("{program} did not finish within {timeout} seconds"));
+            }
+
+            // One bounded operation per ready pipe keeps a busy stream from
+            // starving the other pipes or the next cancellation check.
+            if remaining.is_empty() || stdin.is_none() {
+                stdin = None;
+                fds[0].fd = -1;
+            }
+            // SAFETY: fds is writable for exactly the supplied number of entries.
+            if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, 40) } < 0 {
+                let e = std::io::Error::last_os_error();
+                if e.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(format!("Cannot poll {program}: {e}"));
+            }
+            read_pipe(&mut fds[1], &mut stdout, &mut output)?;
+            read_pipe(&mut fds[2], &mut stderr, &mut errors)?;
+            if fds[0].revents != 0
+                && !cancel.load(Ordering::Relaxed)
+                && start.elapsed().as_secs() < timeout
             {
-                break status;
+                let pipe = stdin.as_mut().unwrap();
+                match pipe.write(&remaining[..remaining.len().min(16384)]) {
+                    Ok(0) => stdin = None,
+                    Ok(n) => remaining = &remaining[n..],
+                    Err(e) if retry_io(&e) => {}
+                    Err(e) => {
+                        write_error = Some(e);
+                        stdin = None;
+                    }
+                }
             }
         }
-        let cancelled = cancel.load(Ordering::Relaxed);
-        if cancelled || start.elapsed().as_secs() >= timeout {
-            // Never signal a process group through an already reaped child's PID.
-            if status.is_none() {
-                stop(&mut child);
-            }
-            return Err(if cancelled {
-                "cancelled".into()
-            } else {
-                format!("{program} did not finish within {timeout} seconds")
-            });
+    })();
+    let status = result.inspect_err(|_| {
+        drop(stdin);
+        // Never signal a process group through an already reaped child's PID.
+        if matches!(child.try_wait(), Ok(None)) {
+            stop(&mut child);
         }
-        thread::sleep(Duration::from_millis(40));
-    };
-    let output = out.join().unwrap_or_default();
-    let errors = err.join().unwrap_or_default();
+    })?;
+    let output = String::from_utf8_lossy(&output).into_owned();
+    let errors = String::from_utf8_lossy(&errors).into_owned();
     if status.success() || found_differences(program, args, status.code()) {
-        // A failing command's own diagnostic takes precedence over a broken pipe.
-        if let Some(writer) = writer {
-            writer
-                .join()
-                .map_err(|_| format!("{program} stdin writer stopped unexpectedly"))?
-                .map_err(|e| format!("Cannot write to {program} stdin: {e}"))?;
+        // Prefer a failing command's own diagnostic over a broken pipe.
+        if !remaining.is_empty() {
+            let reason = write_error
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "command closed its input early".into());
+            return Err(format!("Cannot write to {program} stdin: {reason}"));
         }
         let mutates = mutates(args);
         Ok(if output.is_empty() {
@@ -1964,6 +2035,18 @@ pub(crate) mod tests {
         let error = command_stdin("exec sleep 4", &AtomicBool::new(false), 1).unwrap_err();
         assert!(error.contains("did not finish within"), "{error}");
         assert!(start.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn command_stdin_stops_feeding_an_inherited_pipe_after_child_exit() {
+        // Preserve the read end across the shell's background stdin redirection.
+        let error = command_stdin(
+            "exec 3<&0; (sleep 1; cat <&3 >/dev/null) & exit 0",
+            &AtomicBool::new(false),
+            4,
+        )
+        .unwrap_err();
+        assert!(error.contains("stdin"), "{error}");
     }
 
     #[test]
