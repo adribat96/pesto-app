@@ -62,7 +62,7 @@ impl App {
     fn preview_manifest(&mut self, extra: &[&str]) {
         let mut a = self.selected_base();
         a.extend(extra.iter().map(|s| s.to_string()));
-        self.diff.clear();
+        self.invalidate_preview();
         self.launch(JobKind::Diff, "kubectl", a, Some(self.detail.clone()));
     }
     /// Switches the inspector tab, loading what the tab shows the first time it is needed.
@@ -2122,6 +2122,24 @@ mod tests {
             assert!(app.diff.is_empty());
             assert!(!app.message_is_error);
         }
+    }
+
+    #[test]
+    fn yaml_preview_errors_expire_without_removing_other_messages() {
+        let mut app = App::default();
+        app.fail("unrelated");
+        app.job_failed(JobKind::Diff, "invalid manifest".into());
+        app.job_done(JobKind::Detail, "kind: Service".into());
+        assert!(app.message.is_empty() && !app.message_is_error);
+        assert_eq!(app.toasts.len(), 1);
+        assert_eq!(app.toasts[0].text, "unrelated");
+
+        app.job_failed(JobKind::Diff, "old error".into());
+        app.fail("new error");
+        app.invalidate_preview();
+        assert_eq!(app.message, "new error");
+        assert!(app.message_is_error);
+        assert_eq!(app.toasts.len(), 2);
     }
 
     #[test]
