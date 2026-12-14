@@ -1011,6 +1011,7 @@ impl App {
             }
             page => {
                 let op = KubeOp::List {
+                    selector: None,
                     target: self.target(),
                     resource: page.resource(),
                 };
@@ -1423,19 +1424,21 @@ impl App {
                 .collect();
             return;
         }
-        let mut a = resource_args(
-            &self.settings.context,
-            &self.settings.config,
-            if query.namespace.is_empty() {
-                ALL_NAMESPACES
-            } else {
-                &query.namespace
-            },
-            "pods",
-        );
-        a.extend(query.filter);
+        let mut target = self.target();
+        target.namespace = if query.namespace.is_empty() {
+            ALL_NAMESPACES.into()
+        } else {
+            query.namespace
+        };
         self.pod_list_loading = true;
-        self.launch(JobKind::Pods, "kubectl", a, None);
+        self.launch_op(
+            JobKind::Pods,
+            KubeOp::List {
+                target,
+                resource: "pods",
+                selector: query.selector,
+            },
+        );
     }
     /// Shows one pod from a Pods tab on the Pods page, with its inspector open. The namespace
     /// filter follows the pod unless it already shows every namespace, so the list holds it.
@@ -1759,6 +1762,7 @@ impl App {
     /// Fetches the namespace selector's list for the open cluster.
     fn load_namespaces(&mut self) {
         let op = KubeOp::List {
+            selector: None,
             target: self.target(),
             resource: "namespaces",
         };

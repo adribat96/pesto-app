@@ -101,6 +101,7 @@ fn kubeconfig(dir: &Dir, server: &str, user: &str) -> String {
 }
 fn list(config: &str, namespace: &str, resource: &'static str) -> KubeOp {
     KubeOp::List {
+        selector: None,
         target: Target {
             config: config.into(),
             context: "dev".into(),
@@ -529,4 +530,108 @@ fn pesto_eks_tokens_are_accepted() {
     let issued = parse_credential(&output).unwrap();
     assert!(issued.token.unwrap().starts_with("k8s-aws-v1."));
     assert_eq!(issued.expires, Some(1_795_512_673 + 14 * 60));
+}
+
+#[test]
+fn pods_tab_keeps_scope_and_selectors_on_every_page() {
+    let dir = Dir::new("pods-tab");
+    let (url, seen) = serve(|line, _| {
+        Some(if line.contains("continue=") {
+            (200, pod_list(&["second"], ""))
+        } else {
+            (200, pod_list(&["first"], "more"))
+        })
+    });
+    let config = kubeconfig(&dir, &url, "    token: t");
+    let mut app = app_on(&config);
+    for (resource, selected, path, selector, flag) in [
+        (
+            "namespaces",
+            json!({"metadata":{"name":"other"}}),
+            "/api/v1/namespaces/other/pods",
+            "",
+            "",
+        ),
+        (
+            "nodes",
+            json!({"metadata":{"name":"worker-01"}}),
+            "/api/v1/pods",
+            "fieldSelector=spec.nodeName%3Dworker-01",
+            "--field-selector=spec.nodeName=worker-01",
+        ),
+        (
+            "services",
+            json!({"metadata":{"namespace":"other"},"spec":{"selector":{"app":"api"}}}),
+            "/api/v1/namespaces/other/pods",
+            "labelSelector=app%3Dapi",
+            "--selector=app=api",
+        ),
+        (
+            "deployments",
+            json!({"metadata":{"namespace":"other"},"spec":{"selector":{"matchExpressions":[{"key":"tier","operator":"In","values":["a","b"]}]}}}),
+            "/api/v1/namespaces/other/pods",
+            "labelSelector=tier+in+%28a%2Cb%29",
+            "--selector=tier in (a,b)",
+        ),
+    ] {
+        app.page = crate::Page::Resource(resource);
+        app.selected = Some(selected);
+        app.fetch_pods();
+        let record = app.jobs.history().last().unwrap();
+        let api = record.api.as_deref().expect("native request");
+        assert!(
+            api.starts_with(&format!("GET {path}")) && api.contains(selector),
+            "{api}"
+        );
+        let mut expected = backend::resource_args(
+            "dev",
+            &config,
+            if resource == "nodes" {
+                ALL_NAMESPACES
+            } else {
+                "other"
+            },
+            "pods",
+        );
+        if !flag.is_empty() {
+            expected.push(flag.to_owned());
+        }
+        assert_eq!(record.args, expected);
+        let start = Instant::now();
+        while app.pod_list_loading && start.elapsed() < Duration::from_secs(5) {
+            app.poll();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!app.pod_list_loading);
+        assert_eq!(app.pod_list.len(), 2, "{}", app.pod_list_error);
+        let requests = std::mem::take(&mut *lock(&seen));
+        assert_eq!(requests.len(), 2);
+        for (line, _) in requests {
+            assert!(line.starts_with(&format!("GET {path}?")), "{line}");
+            assert!(line.contains(selector), "{line}");
+            assert_eq!(line.contains("Selector="), !selector.is_empty());
+        }
+    }
+}
+
+#[test]
+fn pods_tab_keeps_the_kubectl_filter_when_native_reads_are_off_or_unavailable() {
+    // An explicit missing file prevents kubectl from using the user's own context.
+    let dir = Dir::new("pods-fallback");
+    let config = dir.0.join("missing").to_string_lossy().into_owned();
+    for enabled in [false, true] {
+        let mut app = app_on(&config);
+        app.settings.api_reads = enabled;
+        app.page = crate::Page::Resource("services");
+        app.selected =
+            Some(json!({"metadata":{"namespace":"other"},"spec":{"selector":{"app":"api"}}}));
+        app.fetch_pods();
+        app.jobs.cancel_views();
+        let record = &app.jobs.history()[0];
+        assert!(record.api.is_none());
+        let mut expected = backend::resource_args("dev", &config, "other", "pods");
+        expected.push("--selector=app=api".into());
+        assert_eq!(record.args, expected);
+        assert_eq!(app.api_fallback_noted.contains("dev"), enabled);
+    }
 }
