@@ -1388,6 +1388,18 @@ impl App {
         }
     }
     fn mfa_prompt_window(&mut self, ctx: &egui::Context) {
+        if let Some(requests) = &self.mfa_requests {
+            match requests.try_recv() {
+                Ok(request) => {
+                    self.mfa_requests = None;
+                    self.mfa_prompt = Some(MfaPrompt::new(&self.cloud.signing_in, request));
+                    self.cloud.status = "Waiting for MFA code…".into();
+                    self.say("Enter your MFA code in the window that opened.");
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.mfa_requests = None,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
         let Some(mut prompt) = self.mfa_prompt.take() else {
             return;
         };
@@ -1402,7 +1414,7 @@ impl App {
                 .color(INK_DIM),
             );
             ui.label(
-                RichText::new(&prompt.serial)
+                RichText::new(&prompt.request.serial)
                     .monospace()
                     .size(11.)
                     .color(INK_FAINT),
@@ -1433,12 +1445,15 @@ impl App {
             ctx.request_repaint();
         }
         if let Some(code) = go.then(|| mfa_code(&prompt.code)).flatten() {
-            self.mfa_code = Some((prompt.profile, code));
-            self.aws_sign_in();
+            let _ = prompt.request.reply.send(code);
+            self.cloud.status = "Signing in…".into();
+            self.note(self.cloud.status.clone());
         } else if open {
             self.mfa_prompt = Some(prompt);
         } else {
-            // Closed without a code: nothing waits for this sign-in any more.
+            self.jobs.cancel(JobKind::is_sign_in);
+            self.cloud.status = "Sign-in cancelled.".into();
+            self.note(self.cloud.status.clone());
             self.cloud.resume = None;
             self.cloud.console_after = None;
         }
@@ -1822,19 +1837,19 @@ fn diff_lines(ui: &mut egui::Ui, text: &str) {
 
 // Native viewports let dialogs move and grow beyond the workspace window.
 // Keep an embedded fallback for headless tests and backends without multi-window support.
-/// The MFA code a role asks for, typed before the sign-in starts.
+/// The active role request, shown only after its source credentials are ready.
 pub(crate) struct MfaPrompt {
     profile: String,
-    serial: String,
+    request: crate::credentials::MfaRequest,
     code: zeroize::Zeroizing<String>,
     /// Frames the window has been asked to come forward.
     focused: u8,
 }
 impl MfaPrompt {
-    pub(crate) fn new(profile: &str, serial: &str) -> Self {
+    fn new(profile: &str, request: crate::credentials::MfaRequest) -> Self {
         Self {
             profile: profile.to_owned(),
-            serial: serial.to_owned(),
+            request,
             code: Default::default(),
             focused: 0,
         }

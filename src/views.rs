@@ -1432,12 +1432,6 @@ impl App {
                 return;
             }
         };
-        // A code typed for another profile is never sent.
-        let mfa_code = self
-            .mfa_code
-            .take()
-            .filter(|(p, _)| *p == profile)
-            .map(|(_, code)| code);
         let config = crate::cloud::aws_config().unwrap_or_default();
         // The shared credentials file may hold secret keys.
         let credentials =
@@ -1447,10 +1441,10 @@ impl App {
             credentials: &credentials,
         };
         let resolved = crate::credentials::source(&files, &profile).and_then(|source| {
-            let serial = source.mfa_serial()?.map(str::to_owned);
-            Ok((source, serial))
+            let needs_mfa = source.mfa_serial()?.is_some();
+            Ok((source, needs_mfa))
         });
-        let (source, serial) = match resolved {
+        let (source, needs_mfa) = match resolved {
             Ok(resolved) => resolved,
             Err(e) => {
                 self.cloud.resume = None;
@@ -1469,11 +1463,13 @@ impl App {
             }
             (_, browser) => browser.clone().unwrap_or_default(),
         };
-        if let (Some(serial), None) = (&serial, &mfa_code) {
-            self.mfa_prompt = Some(crate::dialogs::MfaPrompt::new(&profile, serial));
-            self.say("Enter your MFA code in the window that opened.");
-            return;
-        }
+        self.mfa_prompt = None;
+        self.mfa_requests = None;
+        let mfa = needs_mfa.then(|| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            self.mfa_requests = Some(rx);
+            tx
+        });
         let previous = aws_session_profile();
         clear_aws_session();
         if self.cloud.begin_sign_in(&profile, &previous) {
@@ -1512,11 +1508,7 @@ impl App {
         if source.sso().is_some() && flow == crate::sso::Flow::DeviceCode {
             args.push("--use-device-code".into());
         }
-        let approval = crate::credentials::Approval {
-            flow,
-            browser,
-            mfa_code,
-        };
+        let approval = crate::credentials::Approval { flow, browser, mfa };
         self.jobs.start_task(
             &self.ctx,
             JobKind::AwsSignIn,
