@@ -1,10 +1,10 @@
-//! Resource-page and namespace lists over the Kubernetes API instead of `kubectl get`
-//! (issue #3, first slice; see docs/design/native-kube-client.md).
+//! Resource lists and single-object YAML over the Kubernetes API instead of `kubectl get`
+//! (issues #3 and #8, see docs/design/native-kube-client.md).
 //!
 //! [`prepare`] runs on the UI thread and decides whether a [`KubeOp`] can be answered
 //! natively; anything it cannot handle the way kubectl does falls back to kubectl with a
-//! reason. [`Prepared::run`] runs on the job's thread and answers with the same JSON shape
-//! `kubectl get -o json` prints, so the rest of the app cannot tell the paths apart.
+//! reason. [`Prepared::run`] runs on the job's thread and answers with the same JSON or YAML shape
+//! `kubectl get` prints, so the rest of the app cannot tell the paths apart.
 //!
 //! Credentials: exec plugins (`aws eks get-token`, …) are run by Pesto through
 //! [`backend::run_plugin`], never by kube, so they keep the app's timeout, cancellation and
@@ -93,7 +93,9 @@ const RESOURCES: &[(&str, &str, &str, bool)] = &[
     ),
 ];
 
-/// A list the API can answer, with everything read from the kubeconfig.
+mod yaml;
+
+/// A read the API can answer, with everything read from the kubeconfig.
 pub struct Prepared {
     kubeconfig: Kubeconfig,
     context: String,
@@ -102,6 +104,7 @@ pub struct Prepared {
     /// Identifies the plugin and its inputs, for the credential cache.
     cache_key: String,
     path: String,
+    name: Option<String>,
     kind: &'static str,
     api_version: &'static str,
     /// [`REQUEST_TIMEOUT`]; shorter in tests.
@@ -110,14 +113,23 @@ pub struct Prepared {
 impl Prepared {
     /// `GET <path>`, for the history tooltip.
     pub fn request_line(&self) -> String {
-        format!("GET {}", self.path)
+        match &self.name {
+            Some(name) => format!("GET {}/{name}", self.path),
+            None => format!("GET {}", self.path),
+        }
     }
 }
 
 /// Whether `op` can be answered through the API, and if not, why kubectl must answer it.
 pub fn prepare(op: &KubeOp) -> Result<Prepared, String> {
-    let KubeOp::List { target, resource } = op else {
-        return Err("only lists are read through the API so far".into());
+    let (target, resource, name) = match op {
+        KubeOp::List { target, resource } => (target, resource, None),
+        KubeOp::Get {
+            target,
+            resource,
+            name,
+        } => (target, resource, Some(name.clone())),
+        _ => return Err("only lists and single objects are read through the API so far".into()),
     };
     let &(_, prefix, kind, namespaced) =
         RESOURCES
@@ -189,6 +201,19 @@ pub fn prepare(op: &KubeOp) -> Result<Prepared, String> {
     } else {
         return Err(format!("{namespace:?} is not a valid namespace name"));
     };
+    if let Some(name) = &name {
+        if namespaced && namespace == ALL_NAMESPACES {
+            return Err("a single object needs a namespace".into());
+        }
+        // Keep the history path literal. Leave unusual names that need escaping to kubectl.
+        if matches!(name.as_str(), "" | "." | "..")
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-._:".contains(&b))
+        {
+            return Err("unsupported resource name".into());
+        }
+    }
     let api_version = prefix
         .strip_prefix("/apis/")
         .or_else(|| prefix.strip_prefix("/api/"))
@@ -199,6 +224,7 @@ pub fn prepare(op: &KubeOp) -> Result<Prepared, String> {
         context,
         exec,
         path,
+        name,
         kind,
         api_version,
         timeout: REQUEST_TIMEOUT,
@@ -264,16 +290,16 @@ fn runtime() -> Result<&'static tokio::runtime::Runtime, String> {
 }
 
 impl Prepared {
-    /// Answers the list like `kubectl get <resource> -o json` would, or fails with
+    /// Answers the read like `kubectl get` would, or fails with
     /// kubectl's wording. Runs on the job's thread and stops when `cancel` is set.
     pub fn run(self, cancel: &AtomicBool, aws: &AwsEnv) -> Result<String, String> {
         let (client, cached) = self.client(cancel, aws)?;
-        match self.list(&client, cancel) {
+        match self.read(&client, cancel) {
             // A cached token the server no longer accepts: get a new one, once, like kubectl.
             Err(Failure::Unauthorized(_)) if cached => {
                 lock(credentials()).remove(&self.cache_key);
                 let (client, _) = self.client(cancel, aws)?;
-                self.list(&client, cancel).map_err(Failure::into_message)
+                self.read(&client, cancel).map_err(Failure::into_message)
             }
             other => other.map_err(Failure::into_message),
         }
@@ -345,10 +371,16 @@ impl Prepared {
         Ok((client, false))
     }
 
-    /// Every page of the list, as one `kubectl get -o json` document.
-    fn list(&self, client: &kube::Client, cancel: &AtomicBool) -> Result<String, Failure> {
+    fn read(&self, client: &kube::Client, cancel: &AtomicBool) -> Result<String, Failure> {
         let rt = runtime().map_err(Failure::Other)?;
         let work = async {
+            if let Some(name) = &self.name {
+                let request = Request::new(&self.path)
+                    .get(name, &Default::default())
+                    .map_err(|e| Failure::Other(e.to_string()))?;
+                let text = client.request_text(request).await.map_err(Failure::from)?;
+                return yaml::render(&text).map_err(Failure::Other);
+            }
             let mut items = Vec::new();
             let mut params = ListParams::default().limit(PAGE_SIZE);
             loop {
@@ -368,9 +400,9 @@ impl Prepared {
                     _ => break,
                 }
             }
-            Ok(items)
+            Ok(as_kubectl_list(items, self.kind, self.api_version))
         };
-        let items = rt.block_on(async {
+        rt.block_on(async {
             tokio::select! {
                 result = tokio::time::timeout(self.timeout, work) => result.unwrap_or_else(|_| {
                     Err(Failure::Other(format!(
@@ -380,8 +412,7 @@ impl Prepared {
                 }),
                 () = cancelled(cancel) => Err(Failure::Other("cancelled".into())),
             }
-        })?;
-        Ok(as_kubectl_list(items, self.kind, self.api_version))
+        })
     }
 }
 

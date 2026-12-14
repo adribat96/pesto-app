@@ -1157,14 +1157,14 @@ impl App {
                         if ui
                             .checkbox(
                                 &mut self.settings.api_reads,
-                                "Read resource lists through the Kubernetes API",
+                                "Read resource lists and YAML through the Kubernetes API",
                             )
                             .changed()
                         {
                             self.api_fallback_noted.clear();
                             self.save();
                         }
-                        ui.label(RichText::new("Experimental. Resource pages and the namespace list are read directly, without starting kubectl for each refresh. Command history still shows the kubectl command for each read, marked API. Contexts the API path cannot handle the way kubectl does keep using kubectl.").size(12.).color(INK_FAINT));
+                        ui.label(RichText::new("Experimental. Resource pages, object YAML and the namespace list are read directly, without starting kubectl for each refresh. Command history still shows the kubectl command for each read, marked API. Contexts the API path cannot handle the way kubectl does keep using kubectl.").size(12.).color(INK_FAINT));
                         }
                         SettingsTab::Eks => {
                         eyebrow(ui, "Amazon EKS");
