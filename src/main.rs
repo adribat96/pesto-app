@@ -22,7 +22,7 @@ mod views;
 use backend::*;
 use cloud::Cloud;
 use eframe::egui::{self, Color32, Vec2};
-use jobs::{JobKind, Jobs};
+use jobs::{JobKind, JobOutput, Jobs};
 use kube_op::{KubeOp, Target};
 use rows::{Row, SortKey};
 use serde::{Deserialize, Serialize};
@@ -784,7 +784,7 @@ impl App {
                     return;
                 }
                 Err(reason) => {
-                    if matches!(op, KubeOp::List { .. })
+                    if matches!(op, KubeOp::List { .. } | KubeOp::Top { .. })
                         && self
                             .api_fallback_noted
                             .insert(self.settings.context.clone())
@@ -1044,7 +1044,9 @@ impl App {
                 self.health = Some((self.settings.context.clone(), result.is_ok()));
             }
             match result {
-                Ok(output) => self.job_done(kind, output),
+                Ok(JobOutput::Text(output)) => self.job_done(kind, output),
+                Ok(JobOutput::Nodes(nodes)) => self.usage.set_nodes(Ok(nodes)),
+                Ok(JobOutput::Pods(pods)) => self.usage.set_pods(Ok(pods)),
                 Err(error) => self.job_failed(kind, error),
             }
         }

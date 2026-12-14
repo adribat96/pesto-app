@@ -118,7 +118,10 @@ fn pod_list(names: &[&str], next: &str) -> String {
         .to_string()
 }
 fn run(op: &KubeOp) -> Result<String, String> {
-    prepare(op)?.run(&AtomicBool::new(false), &AwsEnv::default())
+    match prepare(op)?.run(&AtomicBool::new(false), &AwsEnv::default())? {
+        JobOutput::Text(text) => Ok(text),
+        _ => panic!("expected a resource list"),
+    }
 }
 
 #[test]
@@ -172,6 +175,131 @@ fn lists_every_page_with_the_token_and_kubectl_shape() {
     assert!(seen[0].0.contains("limit=500"), "{seen:?}");
     assert!(seen[1].0.contains("continue=next-page"));
     assert!(seen.iter().all(|(_, auth)| auth == "Bearer secret-token"));
+}
+
+#[test]
+fn overview_reads_native_metrics_and_joins_allocatable_by_node_name() {
+    let dir = Dir::new("overview-metrics");
+    let (url, seen) = serve(|line, _| {
+        let items = if line.starts_with("GET /api/v1/nodes?") {
+            json!([
+                {"metadata":{"name":"new"}},
+                {"metadata":{"name":"worker"},"status":{
+                    "capacity":{"cpu":"8","memory":"8Gi"},
+                    "allocatable":{"cpu":"2","memory":"4Gi"}
+                }}
+            ])
+        } else if line.starts_with("GET /apis/metrics.k8s.io/v1beta1/nodes?") {
+            json!([{"metadata":{"name":"worker"},"usage":{"cpu":"501000000n","memory":"1Gi"}}])
+        } else if line.starts_with("GET /apis/metrics.k8s.io/v1beta1/namespaces/web/pods?") {
+            json!([{"metadata":{"namespace":"web","name":"api"},"containers":[
+                {"usage":{"cpu":"500u","memory":"512Ki"}},
+                {"usage":{"cpu":"500000n","memory":"1536Ki"}}
+            ]}])
+        } else {
+            json!([])
+        };
+        Some((200, json!({"items":items}).to_string()))
+    });
+    let config = kubeconfig(&dir, &url, "    token: t");
+    let mut app = app_on(&config);
+    app.refresh_usage();
+    let start = Instant::now();
+    while app.jobs.busy() && start.elapsed() < Duration::from_secs(5) {
+        app.poll();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(app.usage.loaded);
+    assert_eq!(app.usage.nodes.len(), 2, "{:?}", app.usage.error);
+    assert_eq!(app.usage.nodes[0].cpu_pct, None);
+    let worker = &app.usage.nodes[1];
+    assert_eq!(worker.cpu_millis, Some(501.));
+    assert_eq!(worker.cpu_pct, Some(25.));
+    assert_eq!(worker.mem_pct, Some(25.));
+    assert_eq!(app.usage.pods.len(), 1, "{:?}", app.usage.pods_error);
+    let pod = &app.usage.pods[0];
+    assert_eq!(pod.namespace, "web");
+    assert_eq!((pod.cpu_millis, pod.mem_mib), (1., 2.));
+    assert_eq!(lock(&seen).len(), 3);
+    let history = app.jobs.history();
+    assert!(history[0].display().contains("top nodes --no-headers"));
+    assert_eq!(
+        history[0].api.as_deref(),
+        Some("GET /apis/metrics.k8s.io/v1beta1/nodes\nGET /api/v1/nodes")
+    );
+    assert!(history[1].display().contains("top pods --no-headers"));
+    assert_eq!(
+        history[1].api.as_deref(),
+        Some("GET /apis/metrics.k8s.io/v1beta1/namespaces/web/pods")
+    );
+}
+
+#[test]
+fn native_metrics_keep_namespace_scope_and_distinguish_missing_from_forbidden() {
+    let dir = Dir::new("metrics-errors");
+    let (url, _) = serve(|line, _| {
+        let code = if line.contains("/namespaces/") {
+            403
+        } else if line.contains("/nodes?") {
+            503
+        } else {
+            404
+        };
+        Some((
+            code,
+            json!({"kind":"Status","apiVersion":"v1","status":"Failure","code":code,
+            "reason":"Forbidden","message":"access denied"})
+            .to_string(),
+        ))
+    });
+    let config = kubeconfig(&dir, &url, "    token: t");
+    let top = |ns: &str, nodes| {
+        prepare(&KubeOp::Top {
+            target: Target {
+                context: "dev".into(),
+                config: config.clone(),
+                namespace: ns.into(),
+            },
+            nodes,
+        })
+        .unwrap()
+    };
+    let error = |p: Prepared| {
+        p.run(&AtomicBool::new(false), &AwsEnv::default())
+            .unwrap_err()
+    };
+    let all = top(ALL_NAMESPACES, false);
+    assert_eq!(all.request_line(), "GET /apis/metrics.k8s.io/v1beta1/pods");
+    assert_eq!(error(all), "error: Metrics API not available");
+    assert_eq!(error(top("web", true)), "error: Metrics API not available");
+    let default = top("", false);
+    assert_eq!(
+        default.request_line(),
+        "GET /apis/metrics.k8s.io/v1beta1/namespaces/default/pods"
+    );
+    assert_eq!(
+        error(default),
+        "Error from server (Forbidden): access denied"
+    );
+}
+
+#[test]
+fn metrics_fall_back_to_top_when_disabled_or_unsupported() {
+    let dir = Dir::new("top-fallback");
+    let config = dir.0.join("missing").to_string_lossy().into_owned();
+    for enabled in [false, true] {
+        let mut app = app_on(&config);
+        app.settings.api_reads = enabled;
+        app.namespace = ALL_NAMESPACES.into();
+        app.refresh_usage();
+        app.jobs.cancel_views();
+        let history = app.jobs.history();
+        assert_eq!(history.len(), 2);
+        assert!(history.iter().all(|r| r.api.is_none()));
+        assert!(history[0].display().ends_with("top nodes --no-headers"));
+        assert!(history[1].display().ends_with("top pods --no-headers -A"));
+        assert_eq!(app.api_fallback_noted.contains("dev"), enabled);
+    }
 }
 
 #[test]
