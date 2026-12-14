@@ -1270,6 +1270,7 @@ impl App {
                 Err(e) => self.fail(format!("Invalid Helm response: {e}")),
             },
             JobKind::Detail => {
+                self.invalidate_preview();
                 self.detail = s;
                 self.detail_loading = false;
                 if self.detail_tab == Tab::Visual {
@@ -1448,10 +1449,16 @@ impl App {
         self.select_page(Page::Resource("pods"));
         self.open_detail(pod);
     }
+    fn invalidate_preview(&mut self) {
+        self.diff.clear();
+        // Dropping the job's receiver also discards any result awaiting the next poll.
+        self.jobs.cancel(|kind| kind == JobKind::Diff);
+    }
     fn fetch_yaml(&mut self) {
         self.detail_loading = false;
         self.detail_error.clear();
         if self.demo {
+            self.invalidate_preview();
             self.detail = serde_json::to_string_pretty(&self.selected).unwrap_or_default();
             return;
         }
