@@ -692,6 +692,7 @@ fn run_command(
     timeout: Option<u64>,
 ) -> Result<String, String> {
     let timeout = timeout.unwrap_or_else(|| timeout_for(program, args));
+    let start = Instant::now();
     let mut child = command
         .args(args)
         .stdin(Stdio::piped())
@@ -712,31 +713,51 @@ fn run_command(
         let _ = stderr.read_to_end(&mut bytes);
         String::from_utf8_lossy(&bytes).into_owned()
     });
-    if let Some(mut stdin) = child.stdin.take() {
-        if let Some(s) = input {
-            let _ = stdin.write_all(s.as_bytes());
-        }
-    }
-    let start = Instant::now();
+    // A child can stop reading at any point. Keep the supervisor free to stop it.
+    // Taking stdin even without input closes the pipe immediately in that case.
+    let writer = child
+        .stdin
+        .take()
+        .zip(input)
+        .map(|(mut stdin, text)| thread::spawn(move || stdin.write_all(text.as_bytes())));
     let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if cancel.load(Ordering::Relaxed) => {
-                stop(&mut child);
-                return Err("cancelled".into());
-            }
-            Ok(None) if start.elapsed().as_secs() < timeout => {
-                thread::sleep(Duration::from_millis(40))
-            }
-            _ => {
-                stop(&mut child);
-                return Err(format!("{program} did not finish within {timeout} seconds"));
+        let status = child
+            .try_wait()
+            .map_err(|e| format!("Cannot wait for {program}: {e}"))?;
+        // A descendant can hold a pipe open after the direct child exits. Keep
+        // checking the deadline until all the pipe workers can be joined.
+        if let Some(status) = status {
+            if out.is_finished()
+                && err.is_finished()
+                && writer.as_ref().is_none_or(|w| w.is_finished())
+            {
+                break status;
             }
         }
+        let cancelled = cancel.load(Ordering::Relaxed);
+        if cancelled || start.elapsed().as_secs() >= timeout {
+            // Never signal a process group through an already reaped child's PID.
+            if status.is_none() {
+                stop(&mut child);
+            }
+            return Err(if cancelled {
+                "cancelled".into()
+            } else {
+                format!("{program} did not finish within {timeout} seconds")
+            });
+        }
+        thread::sleep(Duration::from_millis(40));
     };
     let output = out.join().unwrap_or_default();
     let errors = err.join().unwrap_or_default();
     if status.success() || found_differences(program, args, status.code()) {
+        // A failing command's own diagnostic takes precedence over a broken pipe.
+        if let Some(writer) = writer {
+            writer
+                .join()
+                .map_err(|_| format!("{program} stdin writer stopped unexpectedly"))?
+                .map_err(|e| format!("Cannot write to {program} stdin: {e}"))?;
+        }
         let mutates = mutates(args);
         Ok(if output.is_empty() {
             errors
@@ -1925,6 +1946,72 @@ pub(crate) mod tests {
         assert!(mutates(&["upgrade".into(), "r".into(), "chart".into()]));
         assert!(!mutates(&["list".into()]));
     }
+    // More than a pipe can buffer, so a child that ignores stdin blocks write_all.
+    fn command_stdin(script: &str, cancel: &AtomicBool, timeout: u64) -> Result<String, String> {
+        run_command(
+            Command::new("/bin/sh"),
+            "sh",
+            &["-c".into(), script.into()],
+            Some("x".repeat(1024 * 1024)),
+            cancel,
+            Some(timeout),
+        )
+    }
+
+    #[test]
+    fn command_stdin_timeout_includes_blocked_writes() {
+        let start = Instant::now();
+        let error = command_stdin("exec sleep 4", &AtomicBool::new(false), 1).unwrap_err();
+        assert!(error.contains("did not finish within"), "{error}");
+        assert!(start.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn command_stdin_deadline_also_bounds_inherited_output_pipes() {
+        let start = Instant::now();
+        let error = command_stdin(
+            "cat >/dev/null; sleep 4 & exit 0",
+            &AtomicBool::new(false),
+            1,
+        )
+        .unwrap_err();
+        assert!(error.contains("did not finish within"), "{error}");
+        assert!(start.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn command_stdin_cancellation_interrupts_blocked_writes() {
+        let cancel = AtomicBool::new(false);
+        let start = Instant::now();
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                thread::sleep(Duration::from_millis(150));
+                cancel.store(true, Ordering::Relaxed);
+            });
+            assert_eq!(
+                command_stdin("exec sleep 4", &cancel, 10).unwrap_err(),
+                "cancelled"
+            );
+        });
+        assert!(start.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn command_stdin_rejects_partial_input_and_preserves_child_errors() {
+        let cancel = AtomicBool::new(false);
+        let error = command_stdin("exit 0", &cancel, 5).unwrap_err();
+        assert!(error.contains("stdin"), "{error}");
+        let error = command_stdin("echo 'invalid manifest' >&2; exit 2", &cancel, 5).unwrap_err();
+        assert!(error.contains("invalid manifest"), "{error}");
+    }
+
+    #[test]
+    fn command_stdin_delivers_large_input_and_eof() {
+        let output = command_stdin("exec cat", &AtomicBool::new(false), 5).unwrap();
+        assert_eq!(output.len(), 1024 * 1024);
+        assert!(output.bytes().all(|b| b == b'x'));
+    }
+
     #[test]
     fn stop_terminates_a_child_promptly() {
         use std::os::unix::process::ExitStatusExt;
