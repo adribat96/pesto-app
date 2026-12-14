@@ -1470,12 +1470,7 @@ impl App {
             self.mfa_requests = Some(rx);
             tx
         });
-        let previous = aws_session_profile();
-        clear_aws_session();
-        if self.cloud.begin_sign_in(&profile, &previous) {
-            // The list (and any scan still running) belongs to the other account.
-            self.jobs.cancel(|k| k == JobKind::CloudDiscover);
-        }
+        self.begin_aws_sign_in(&profile, needs_mfa);
         let flow = if self.settings.sso_device_code {
             crate::sso::Flow::DeviceCode
         } else {
@@ -1524,6 +1519,18 @@ impl App {
                     .map(|lines| lines.as_str().to_owned())
             },
         );
+    }
+    pub(crate) fn begin_aws_sign_in(&mut self, profile: &str, needs_mfa: bool) {
+        let previous = aws_session_profile();
+        // An MFA challenge can be dismissed. Leave the old session bound to its
+        // original profile until set_aws_session validates the replacement.
+        if !needs_mfa {
+            clear_aws_session();
+        }
+        if self.cloud.begin_sign_in(profile, &previous) {
+            // The list (and any scan still running) belongs to the other account.
+            self.jobs.cancel(|k| k == JobKind::CloudDiscover);
+        }
     }
     /// Bottom-bar summary of the AWS session: profile and time left, coloured by urgency.
     /// Hidden when there is no session and no cluster that would need one.
@@ -1957,10 +1964,10 @@ impl App {
                 ui.label(RichText::new("AWS profile").font(display(14.)).color(INK));
                 let (text, color) = match aws_session_state() {
                     AwsState::Active(Some(left)) => (
-                        format!("Signed in · {} min left", left / 60),
+                        format!("Signed in as {} · {} min left", aws_session_profile(), left / 60),
                         if left < 600 { WARN } else { OK },
                     ),
-                    AwsState::Active(None) => ("Signed in · no expiry reported".to_owned(), OK),
+                    AwsState::Active(None) => (format!("Signed in as {} · no expiry reported", aws_session_profile()), OK),
                     AwsState::Expired => ("Session expired · sign in again".to_owned(), DANGER),
                     AwsState::None => ("Not signed in".to_owned(), INK_FAINT),
                 };

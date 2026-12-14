@@ -1451,12 +1451,19 @@ impl App {
         } else if open {
             self.mfa_prompt = Some(prompt);
         } else {
-            self.jobs.cancel(JobKind::is_sign_in);
-            self.cloud.status = "Sign-in cancelled.".into();
-            self.note(self.cloud.status.clone());
-            self.cloud.resume = None;
-            self.cloud.console_after = None;
+            self.cancel_mfa();
         }
+    }
+    fn cancel_mfa(&mut self) {
+        self.jobs.cancel(JobKind::is_sign_in);
+        self.cloud.signing_in.clear();
+        self.cloud.resume = None;
+        self.cloud.console_after = None;
+        if matches!(aws_session_state(), AwsState::Active(_)) {
+            self.cloud.profile = aws_session_profile();
+        }
+        self.cloud.status = "Sign-in cancelled.".into();
+        self.note(self.cloud.status.clone());
     }
     fn confirm_window(&mut self, ctx: &egui::Context) {
         let Some(pending) = self.confirm.take() else {
@@ -2111,6 +2118,38 @@ mod tests {
         app.open_aws_console("not-from-aws".into());
         assert!(app.browser_prompt.is_none());
     }
+    #[test]
+    fn cancelling_mfa_keeps_only_the_original_unexpired_session() {
+        let _guard = crate::backend::tests::AWS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut app = App::default();
+        app.settings
+            .aws_profiles
+            .insert("target".into(), "next".into());
+        set_aws_session(
+            "AWS_ACCESS_KEY_ID=test\nAWS_SECRET_ACCESS_KEY=test\n",
+            "old",
+        )
+        .unwrap();
+        let generation = aws_session_generation();
+        app.begin_aws_sign_in("next", true);
+        assert!(app
+            .aws_env("kubectl", &["--context".into(), "target".into()])
+            .is_empty());
+        app.cancel_mfa();
+        assert_eq!(app.cloud.profile, "old");
+        assert_eq!(aws_session_profile(), "old");
+        assert_eq!(aws_session_generation(), generation);
+        assert!(!aws_session_env().is_empty());
+
+        app.begin_aws_sign_in("next", true);
+        set_aws_expiry(1);
+        app.cancel_mfa();
+        assert!(aws_session_env().is_empty());
+        clear_aws_session();
+    }
+
     #[test]
     fn mfa_codes_are_six_digits() {
         assert_eq!(
