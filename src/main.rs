@@ -22,7 +22,7 @@ mod views;
 use backend::*;
 use cloud::Cloud;
 use eframe::egui::{self, Color32, Vec2};
-use jobs::{JobKind, Jobs};
+use jobs::{JobKind, JobOutput, Jobs};
 use kube_op::{KubeOp, Target};
 use rows::{Row, SortKey};
 use serde::{Deserialize, Serialize};
@@ -418,6 +418,7 @@ struct App {
     message_is_error: bool,
     toasts: Vec<Toast>,
     toast_seq: u64,
+    preview_error_toast: Option<u64>,
     palette: palette::Palette,
     /// Navigation rail shows labels beside its icons.
     rail_expanded: bool,
@@ -459,10 +460,9 @@ struct App {
     browsers: Option<(Vec<browser::Browser>, Option<String>)>,
     /// The console waiting for the user to pick the console browser.
     browser_prompt: Option<dialogs::BrowserPrompt>,
-    /// The MFA code question open for a sign-in, and the code typed for that profile,
-    /// used by the next sign-in to it.
+    /// Only the current sign-in can open an MFA prompt or receive its reply.
+    mfa_requests: Option<std::sync::mpsc::Receiver<credentials::MfaRequest>>,
     mfa_prompt: Option<dialogs::MfaPrompt>,
-    mfa_code: Option<(String, zeroize::Zeroizing<String>)>,
     /// Debug pod deletion currently in flight.
     cleanup: Option<DebugPod>,
     /// Shells that ended while another cleanup was running; their pods wait here.
@@ -532,6 +532,7 @@ impl Default for App {
             message_is_error: false,
             toasts: Vec::new(),
             toast_seq: 0,
+            preview_error_toast: None,
             palette: palette::Palette::default(),
             rail_expanded: args.iter().any(|a| a == "--rail-expanded"),
             health: None,
@@ -560,7 +561,7 @@ impl Default for App {
             browsers: None,
             browser_prompt: None,
             mfa_prompt: None,
-            mfa_code: None,
+            mfa_requests: None,
             debug_config: String::new(),
             cleanup: None,
             pending_cleanups: Vec::new(),
@@ -717,7 +718,8 @@ impl App {
     fn toast(&mut self, text: String, error: bool) {
         // Repeating the newest message refreshes it instead of stacking a copy.
         if let Some(last) = self.toasts.last_mut() {
-            if last.text == text && last.error == error {
+            if Some(last.id) != self.preview_error_toast && last.text == text && last.error == error
+            {
                 last.born = Instant::now();
                 return;
             }
@@ -784,10 +786,12 @@ impl App {
                     return;
                 }
                 Err(reason) => {
-                    if matches!(op, KubeOp::List { .. } | KubeOp::Get { .. })
-                        && self
-                            .api_fallback_noted
-                            .insert(self.settings.context.clone())
+                    if matches!(
+                        op,
+                        KubeOp::List { .. } | KubeOp::Get { .. } | KubeOp::Top { .. }
+                    ) && self
+                        .api_fallback_noted
+                        .insert(self.settings.context.clone())
                     {
                         self.say(format!(
                             "Reading this cluster with kubectl instead of the API: {reason}."
@@ -968,7 +972,7 @@ impl App {
         self.rows.clear();
         self.visible.clear();
         self.detail.clear();
-        self.diff.clear();
+        self.invalidate_preview();
         if page == Page::Cloud {
             self.cloud.load_profiles();
         }
@@ -1011,6 +1015,7 @@ impl App {
             }
             page => {
                 let op = KubeOp::List {
+                    selector: None,
                     target: self.target(),
                     resource: page.resource(),
                 };
@@ -1044,7 +1049,9 @@ impl App {
                 self.health = Some((self.settings.context.clone(), result.is_ok()));
             }
             match result {
-                Ok(output) => self.job_done(kind, output),
+                Ok(JobOutput::Text(output)) => self.job_done(kind, output),
+                Ok(JobOutput::Nodes(nodes)) => self.usage.set_nodes(Ok(nodes)),
+                Ok(JobOutput::Pods(pods)) => self.usage.set_pods(Ok(pods)),
                 Err(error) => self.job_failed(kind, error),
             }
         }
@@ -1068,7 +1075,16 @@ impl App {
             JobKind::CloudConnect => self.cloud.pending = None,
             JobKind::InstallTools => self.tools = tools::status(),
             JobKind::Diff => self.diff = error.trim().to_owned(),
-            JobKind::Cleanup => self.finish_cleanup(false),
+            JobKind::Cleanup => {
+                if let Some(pod) = self.finish_cleanup() {
+                    error = format!(
+                        "Check {DEBUG_NAMESPACE}/{} in context {} for manual cleanup.\n{}",
+                        pod.name,
+                        pod.context,
+                        error.trim()
+                    );
+                }
+            }
             JobKind::Detail => {
                 self.detail_loading = false;
                 self.detail_error = error.trim().to_owned();
@@ -1084,6 +1100,9 @@ impl App {
             _ => {}
         }
         self.fail(format!("{}: {}", kind.label(), error.trim()));
+        if kind == JobKind::Diff {
+            self.preview_error_toast = Some(self.toast_seq);
+        }
     }
     fn job_done(&mut self, kind: JobKind, s: String) {
         match kind {
@@ -1270,6 +1289,7 @@ impl App {
                 Err(e) => self.fail(format!("Invalid Helm response: {e}")),
             },
             JobKind::Detail => {
+                self.invalidate_preview();
                 self.detail = s;
                 self.detail_loading = false;
                 if self.detail_tab == Tab::Visual {
@@ -1297,11 +1317,7 @@ impl App {
             JobKind::NodeMetrics => self.usage.nodes_answered(Ok(&s)),
             JobKind::PodMetrics => self.usage.pods_answered(Ok(&s)),
             JobKind::Cleanup => {
-                if self.cleanup.is_none() {
-                    return;
-                }
-                self.finish_cleanup(true);
-                if !s.trim().is_empty() {
+                if self.finish_cleanup().is_some() && !s.trim().is_empty() {
                     self.say("Node debug pod removed.");
                 }
             }
@@ -1386,7 +1402,7 @@ impl App {
         self.detail_loading = false;
         self.detail_error.clear();
         self.detail.clear();
-        self.diff.clear();
+        self.invalidate_preview();
         self.pod_list.clear();
         self.pod_list_loading = false;
         self.pod_list_error.clear();
@@ -1423,19 +1439,21 @@ impl App {
                 .collect();
             return;
         }
-        let mut a = resource_args(
-            &self.settings.context,
-            &self.settings.config,
-            if query.namespace.is_empty() {
-                ALL_NAMESPACES
-            } else {
-                &query.namespace
-            },
-            "pods",
-        );
-        a.extend(query.filter);
+        let mut target = self.target();
+        target.namespace = if query.namespace.is_empty() {
+            ALL_NAMESPACES.into()
+        } else {
+            query.namespace
+        };
         self.pod_list_loading = true;
-        self.launch(JobKind::Pods, "kubectl", a, None);
+        self.launch_op(
+            JobKind::Pods,
+            KubeOp::List {
+                target,
+                resource: "pods",
+                selector: query.selector,
+            },
+        );
     }
     /// Shows one pod from a Pods tab on the Pods page, with its inspector open. The namespace
     /// filter follows the pod unless it already shows every namespace, so the list holds it.
@@ -1448,10 +1466,23 @@ impl App {
         self.select_page(Page::Resource("pods"));
         self.open_detail(pod);
     }
+    fn invalidate_preview(&mut self) {
+        self.diff.clear();
+        if let Some(id) = self.preview_error_toast.take() {
+            self.toasts.retain(|toast| toast.id != id);
+            // A newer toast or routine status owns the message now.
+            if self.toast_seq == id && self.message_is_error {
+                self.note("");
+            }
+        }
+        // Dropping the job's receiver also discards any result awaiting the next poll.
+        self.jobs.cancel(|kind| kind == JobKind::Diff);
+    }
     fn fetch_yaml(&mut self) {
         self.detail_loading = false;
         self.detail_error.clear();
         if self.demo {
+            self.invalidate_preview();
             self.detail = serde_json::to_string_pretty(&self.selected).unwrap_or_default();
             return;
         }
@@ -1630,12 +1661,11 @@ impl App {
         );
         self.cleanup = Some(pod);
     }
-    /// Ends one cleanup and, on success, starts one that was waiting for its turn.
-    fn finish_cleanup(&mut self, next: bool) {
-        self.cleanup = None;
-        if next {
-            self.start_next_cleanup();
-        }
+    /// Each deletion is independent. Return the finished target for error reporting.
+    fn finish_cleanup(&mut self) -> Option<DebugPod> {
+        let finished = self.cleanup.take()?;
+        self.start_next_cleanup();
+        Some(finished)
     }
     fn start_forward(&mut self) {
         if self.demo {
@@ -1703,7 +1733,7 @@ impl App {
         self.rows.clear();
         self.visible.clear();
         self.detail.clear();
-        self.diff.clear();
+        self.invalidate_preview();
         self.log_filter.clear();
         self.logs.clear();
         self.log_revision = self.log_revision.wrapping_add(1);
@@ -1715,10 +1745,14 @@ impl App {
         // The console waiting for a sign-in or a browser choice was for the cluster left.
         self.cloud.console_after = None;
         self.browser_prompt = None;
-        self.mfa_prompt = None;
-        self.mfa_code = None;
-        // A sign-in still waiting to open some other cluster must not pull the user back there.
-        if self.cloud.resume.as_ref().is_some_and(|r| *r != context) {
+        // Keep the reply channel only when opening the sign-in's own cluster.
+        if self.cloud.resume.as_deref() != Some(&context)
+            && (self.cloud.resume.is_some()
+                || self.mfa_prompt.is_some()
+                || self.mfa_requests.is_some())
+        {
+            self.mfa_prompt = None;
+            self.mfa_requests = None;
             self.cloud.resume = None;
             self.jobs.cancel(JobKind::is_sign_in);
             self.cloud.status = "Sign-in cancelled: another cluster was opened.".into();
@@ -1759,6 +1793,7 @@ impl App {
     /// Fetches the namespace selector's list for the open cluster.
     fn load_namespaces(&mut self) {
         let op = KubeOp::List {
+            selector: None,
             target: self.target(),
             resource: "namespaces",
         };
@@ -1975,6 +2010,10 @@ impl Drop for App {
         {
             self.settings.window_size = Some(self.window_size);
             let _ = self.settings.save_to(&self.settings_path);
+        }
+        // A test may unwind with synthetic cleanup targets still queued.
+        if cfg!(test) {
+            return;
         }
         // Stop the shell before deleting its debug pod; fields would otherwise drop after this.
         let mut targets: Vec<DebugPod> = self.take_debug_pod().into_iter().collect();
@@ -2419,6 +2458,23 @@ mod tests {
         assert_eq!(app.cloud.resume.as_deref(), Some("eks-prod"));
     }
     #[test]
+    fn switching_away_disconnects_the_pending_mfa_request() {
+        let mut app = App::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.mfa_requests = Some(rx);
+        app.cloud.resume = Some("eks-prod".into());
+        app.switch_cluster_state("eks-prod".into());
+        assert!(app.mfa_requests.is_some());
+        app.switch_cluster_state("kind-dev".into());
+        let (reply, _) = std::sync::mpsc::channel();
+        assert!(tx
+            .send(credentials::MfaRequest {
+                serial: "device".into(),
+                reply
+            })
+            .is_err());
+    }
+    #[test]
     fn an_aws_context_without_its_session_waits_for_sign_in() {
         let mut app = App::default();
         app.settings.context = "prod-main".into();
@@ -2462,10 +2518,45 @@ mod tests {
             "the running cleanup is untouched"
         );
         assert_eq!(app.pending_cleanups, vec![waiting]);
-        // Keep Drop from running kubectl against these made-up clusters.
-        app.cleanup = None;
-        app.pending_cleanups.clear();
     }
+    #[test]
+    fn failed_debug_cleanup_advances_the_queue_and_keeps_the_error_visible() {
+        let mut app = App::default();
+        let failed = DebugPod {
+            name: "node-debugger-node-1-aaaaa".into(),
+            context: "first-cluster".into(),
+            config: "/first".into(),
+            aws: AwsEnv::default(),
+        };
+        let waiting = DebugPod {
+            name: "node-debugger-node-2-bbbbb".into(),
+            context: "second-cluster".into(),
+            config: "/second".into(),
+            aws: AwsEnv::default(),
+        };
+        app.cleanup = Some(failed.clone());
+        app.pending_cleanups.push(waiting.clone());
+        app.job_failed(JobKind::Cleanup, "Forbidden".into());
+        assert_eq!(app.cleanup.as_ref(), Some(&waiting));
+        assert!(app.pending_cleanups.is_empty());
+        assert_eq!(app.jobs.history().len(), 1);
+        assert_eq!(app.jobs.history()[0].args, waiting.delete_args());
+
+        let start = Instant::now();
+        while app.jobs.running(JobKind::Cleanup) && start.elapsed() < Duration::from_secs(5) {
+            app.poll();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(app.cleanup.is_none());
+        assert_eq!(app.jobs.history().len(), 1);
+        assert_eq!(app.jobs.history()[0].status, jobs::CommandStatus::Ok);
+        assert!(app.toasts.iter().any(|t| t.error
+            && t.text.contains(&failed.name)
+            && t.text.contains(&failed.context)
+            && t.text.contains(DEBUG_NAMESPACE)
+            && t.text.contains("Forbidden")));
+    }
+
     #[test]
     fn debug_cleanup_deletes_only_the_announced_pod_in_the_shells_cluster() {
         let pod = DebugPod {
