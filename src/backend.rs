@@ -744,7 +744,18 @@ fn run_command(
         .stderr(Stdio::piped())
         .process_group(0)
         .spawn()
-        .map_err(|e| format!("Cannot start {program}: {e}"))?;
+        .map_err(|e| {
+            // Match kubectl's wording so App::job_failed can offer Pesto credentials.
+            if e.kind() == std::io::ErrorKind::NotFound
+                && std::path::Path::new(program)
+                    .file_name()
+                    .is_some_and(|n| n == "aws")
+            {
+                format!("executable aws not found: {e}")
+            } else {
+                format!("Cannot start {program}: {e}")
+            }
+        })?;
     let mut stdout = child.stdout.take().unwrap();
     let mut stderr = child.stderr.take().unwrap();
     // Own all three pipes here so no detached worker can outlive the deadline.
