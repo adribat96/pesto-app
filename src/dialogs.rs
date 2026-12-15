@@ -62,7 +62,7 @@ impl App {
     fn preview_manifest(&mut self, extra: &[&str]) {
         let mut a = self.selected_base();
         a.extend(extra.iter().map(|s| s.to_string()));
-        self.diff.clear();
+        self.invalidate_preview();
         self.launch(JobKind::Diff, "kubectl", a, Some(self.detail.clone()));
     }
     /// Switches the inspector tab, loading what the tab shows the first time it is needed.
@@ -573,13 +573,16 @@ impl App {
                 .auto_shrink([false, false])
                 .max_height((ui.available_height() - spare).max(80.))
                 .show(ui, |ui| {
-                    ui.add(
+                    let editor = ui.add(
                         egui::TextEdit::multiline(&mut self.detail)
                             .font(egui::TextStyle::Monospace)
                             .frame(false)
                             .desired_width(f32::INFINITY)
                             .desired_rows(20),
                     );
+                    if editor.changed() {
+                        self.invalidate_preview();
+                    }
                 });
         });
         ui.add_space(4.);
@@ -1165,7 +1168,7 @@ impl App {
                             self.save();
                         }
                         ui.label(RichText::new("Overview charts use the Metrics API when this setting is enabled.").size(12.).color(INK_FAINT));
-                        ui.label(RichText::new("Experimental. Resource pages and the namespace list are read directly, without starting kubectl for each refresh. Command history still shows the kubectl command for each read, marked API. Contexts the API path cannot handle the way kubectl does keep using kubectl.").size(12.).color(INK_FAINT));
+                        ui.label(RichText::new("Experimental. Resource pages, the namespace list and the Pods tab are read directly, without starting kubectl for each refresh. Command history still shows the kubectl command for each read, marked API. Contexts the API path cannot handle the way kubectl does keep using kubectl.").size(12.).color(INK_FAINT));
                         }
                         SettingsTab::Eks => {
                         eyebrow(ui, "Amazon EKS");
@@ -1389,6 +1392,18 @@ impl App {
         }
     }
     fn mfa_prompt_window(&mut self, ctx: &egui::Context) {
+        if let Some(requests) = &self.mfa_requests {
+            match requests.try_recv() {
+                Ok(request) => {
+                    self.mfa_requests = None;
+                    self.mfa_prompt = Some(MfaPrompt::new(&self.cloud.signing_in, request));
+                    self.cloud.status = "Waiting for MFA code…".into();
+                    self.say("Enter your MFA code in the window that opened.");
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.mfa_requests = None,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
         let Some(mut prompt) = self.mfa_prompt.take() else {
             return;
         };
@@ -1403,7 +1418,7 @@ impl App {
                 .color(INK_DIM),
             );
             ui.label(
-                RichText::new(&prompt.serial)
+                RichText::new(&prompt.request.serial)
                     .monospace()
                     .size(11.)
                     .color(INK_FAINT),
@@ -1434,15 +1449,25 @@ impl App {
             ctx.request_repaint();
         }
         if let Some(code) = go.then(|| mfa_code(&prompt.code)).flatten() {
-            self.mfa_code = Some((prompt.profile, code));
-            self.aws_sign_in();
+            let _ = prompt.request.reply.send(code);
+            self.cloud.status = "Signing in…".into();
+            self.note(self.cloud.status.clone());
         } else if open {
             self.mfa_prompt = Some(prompt);
         } else {
-            // Closed without a code: nothing waits for this sign-in any more.
-            self.cloud.resume = None;
-            self.cloud.console_after = None;
+            self.cancel_mfa();
         }
+    }
+    fn cancel_mfa(&mut self) {
+        self.jobs.cancel(JobKind::is_sign_in);
+        self.cloud.signing_in.clear();
+        self.cloud.resume = None;
+        self.cloud.console_after = None;
+        if matches!(aws_session_state(), AwsState::Active(_)) {
+            self.cloud.profile = aws_session_profile();
+        }
+        self.cloud.status = "Sign-in cancelled.".into();
+        self.note(self.cloud.status.clone());
     }
     fn confirm_window(&mut self, ctx: &egui::Context) {
         let Some(pending) = self.confirm.take() else {
@@ -1823,19 +1848,19 @@ fn diff_lines(ui: &mut egui::Ui, text: &str) {
 
 // Native viewports let dialogs move and grow beyond the workspace window.
 // Keep an embedded fallback for headless tests and backends without multi-window support.
-/// The MFA code a role asks for, typed before the sign-in starts.
+/// The active role request, shown only after its source credentials are ready.
 pub(crate) struct MfaPrompt {
     profile: String,
-    serial: String,
+    request: crate::credentials::MfaRequest,
     code: zeroize::Zeroizing<String>,
     /// Frames the window has been asked to come forward.
     focused: u8,
 }
 impl MfaPrompt {
-    pub(crate) fn new(profile: &str, serial: &str) -> Self {
+    fn new(profile: &str, request: crate::credentials::MfaRequest) -> Self {
         Self {
             profile: profile.to_owned(),
-            serial: serial.to_owned(),
+            request,
             code: Default::default(),
             focused: 0,
         }
@@ -2077,6 +2102,78 @@ pub(crate) fn desktop_window(
 mod tests {
     use super::*;
     #[test]
+    fn editing_yaml_invalidates_completed_and_pending_yaml_previews() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut app = App::default();
+        app.detail = "kind: Pod".into();
+        let frame = |app: &mut App, events| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| app.yaml_tab(ui));
+                },
+            );
+        };
+        // Focus the editor without changing its contents.
+        app.job_done(JobKind::Diff, String::new());
+        frame(&mut app, vec![]);
+        frame(
+            &mut app,
+            vec![egui::Event::Key {
+                key: egui::Key::Tab,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Default::default(),
+            }],
+        );
+        assert_eq!(app.diff, "No differences.");
+        frame(&mut app, vec![egui::Event::Text("x".into())]);
+        assert_ne!(app.detail, "kind: Pod");
+        assert!(app.diff.is_empty());
+
+        for result in [Ok("stale output".into()), Err("stale error".into())] {
+            app.jobs
+                .start_task(&ctx, JobKind::Diff, "fake", vec![], true, move |_| result);
+            frame(&mut app, vec![egui::Event::Text("y".into())]);
+            assert!(!app.jobs.running(JobKind::Diff));
+            app.poll();
+            assert!(app.diff.is_empty());
+            assert!(!app.message_is_error);
+        }
+    }
+
+    #[test]
+    fn yaml_preview_errors_expire_without_removing_other_messages() {
+        let mut app = App::default();
+        app.fail("unrelated");
+        app.job_failed(JobKind::Diff, "invalid manifest".into());
+        app.job_done(JobKind::Detail, "kind: Service".into());
+        assert!(app.message.is_empty() && !app.message_is_error);
+        assert_eq!(app.toasts.len(), 1);
+        assert_eq!(app.toasts[0].text, "unrelated");
+
+        app.job_failed(JobKind::Diff, "old error".into());
+        app.fail("new error");
+        app.invalidate_preview();
+        assert_eq!(app.message, "new error");
+        assert!(app.message_is_error);
+        assert_eq!(app.toasts.len(), 2);
+    }
+
+    #[test]
+    fn replacing_yaml_clears_the_yaml_preview() {
+        let mut app = App::default();
+        app.job_done(JobKind::Diff, "previous output".into());
+        app.job_done(JobKind::Detail, "kind: Service".into());
+        assert!(app.diff.is_empty());
+    }
+
+    #[test]
     fn the_console_opens_for_the_clicked_cluster_not_the_open_one() {
         let mut app = crate::App::default();
         app.settings.context = "open".into();
@@ -2097,6 +2194,38 @@ mod tests {
         app.open_aws_console("not-from-aws".into());
         assert!(app.browser_prompt.is_none());
     }
+    #[test]
+    fn cancelling_mfa_keeps_only_the_original_unexpired_session() {
+        let _guard = crate::backend::tests::AWS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut app = App::default();
+        app.settings
+            .aws_profiles
+            .insert("target".into(), "next".into());
+        set_aws_session(
+            "AWS_ACCESS_KEY_ID=test\nAWS_SECRET_ACCESS_KEY=test\n",
+            "old",
+        )
+        .unwrap();
+        let generation = aws_session_generation();
+        app.begin_aws_sign_in("next", true);
+        assert!(app
+            .aws_env("kubectl", &["--context".into(), "target".into()])
+            .is_empty());
+        app.cancel_mfa();
+        assert_eq!(app.cloud.profile, "old");
+        assert_eq!(aws_session_profile(), "old");
+        assert_eq!(aws_session_generation(), generation);
+        assert!(!aws_session_env().is_empty());
+
+        app.begin_aws_sign_in("next", true);
+        set_aws_expiry(1);
+        app.cancel_mfa();
+        assert!(aws_session_env().is_empty());
+        clear_aws_session();
+    }
+
     #[test]
     fn mfa_codes_are_six_digits() {
         assert_eq!(

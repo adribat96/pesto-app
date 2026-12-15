@@ -1,4 +1,4 @@
-//! Resource-page and namespace lists over the Kubernetes API instead of `kubectl get`
+//! Resource-page, namespace and inspector pod lists over the Kubernetes API instead of `kubectl get`
 //! (issue #3, first slice; see docs/design/native-kube-client.md).
 //!
 //! [`prepare`] runs on the UI thread and decides whether a [`KubeOp`] can be answered
@@ -10,7 +10,7 @@
 //! [`backend::run_plugin`], never by kube, so they keep the app's timeout, cancellation and
 //! process-group stop, get the context's in-memory AWS session, and their environment never
 //! reaches an error message. kube only ever sees the resulting token or client certificate.
-use crate::backend::{self, AwsEnv, ALL_NAMESPACES};
+use crate::backend::{self, AwsEnv, ListSelector, ALL_NAMESPACES};
 use crate::jobs::JobOutput;
 use crate::kube_op::KubeOp;
 use base64::Engine as _;
@@ -105,6 +105,7 @@ pub struct Prepared {
     /// Identifies the plugin, its inputs and the cached client’s retry policy.
     cache_key: String,
     path: String,
+    params: ListParams,
     kind: &'static str,
     api_version: &'static str,
     /// [`REQUEST_TIMEOUT`]; shorter in tests.
@@ -116,27 +117,36 @@ impl Prepared {
         if self.kind == "NodeMetrics" {
             return format!("GET {}\nGET /api/v1/nodes", self.path);
         }
+        if self.params.label_selector.is_some() || self.params.field_selector.is_some() {
+            if let Ok(request) = Request::new(&self.path).list(&self.params) {
+                return format!("GET {}", request.uri());
+            }
+        }
         format!("GET {}", self.path)
     }
 }
 
 /// Whether `op` can be answered through the API, and if not, why kubectl must answer it.
 pub fn prepare(op: &KubeOp) -> Result<Prepared, String> {
-    let (target, resource, prefix, kind, namespaced) = match op {
+    let (target, resource, prefix, kind, namespaced, selector) = match op {
         KubeOp::Top {
             target,
             nodes: true,
-        } => (target, "nodes", METRICS, "NodeMetrics", false),
+        } => (target, "nodes", METRICS, "NodeMetrics", false, &None),
         KubeOp::Top {
             target,
             nodes: false,
-        } => (target, "pods", METRICS, "PodMetrics", true),
-        KubeOp::List { target, resource } => {
+        } => (target, "pods", METRICS, "PodMetrics", true, &None),
+        KubeOp::List {
+            target,
+            resource,
+            selector,
+        } => {
             let &(plural, prefix, kind, namespaced) = RESOURCES
                 .iter()
                 .find(|(plural, ..)| plural == resource)
                 .ok_or_else(|| format!("{resource} is not in the API table"))?;
-            (target, plural, prefix, kind, namespaced)
+            (target, plural, prefix, kind, namespaced, selector)
         }
         _ => return Err("only lists and metrics are read through the API so far".into()),
     };
@@ -210,7 +220,14 @@ pub fn prepare(op: &KubeOp) -> Result<Prepared, String> {
         .or_else(|| prefix.strip_prefix("/api/"))
         .unwrap_or(prefix);
     let metrics = prefix == METRICS;
+    let params = ListParams::default();
+    let params = match selector {
+        Some(ListSelector::Labels(s)) => params.labels(s),
+        Some(ListSelector::Fields(s)) => params.fields(s),
+        None => params,
+    };
     Ok(Prepared {
+        params,
         cache_key: format!("{}\u{0}{context}\u{0}{exec:?}\u{0}{metrics}", target.config),
         kubeconfig,
         context,
@@ -371,10 +388,10 @@ impl Prepared {
     fn list(&self, client: &kube::Client, cancel: &AtomicBool) -> Result<JobOutput, Failure> {
         let rt = runtime().map_err(Failure::Other)?;
         let work = async {
-            let items = pages(client, &self.path).await?;
+            let items = pages(client, &self.path, &self.params).await?;
             match self.kind {
                 "NodeMetrics" => {
-                    let nodes = pages(client, "/api/v1/nodes").await?;
+                    let nodes = pages(client, "/api/v1/nodes", &ListParams::default()).await?;
                     Ok(JobOutput::Nodes(crate::metrics::node_metrics(
                         &items, &nodes,
                     )))
@@ -401,9 +418,13 @@ impl Prepared {
     }
 }
 
-async fn pages(client: &kube::Client, path: &str) -> Result<Vec<Value>, Failure> {
+async fn pages(
+    client: &kube::Client,
+    path: &str,
+    params: &ListParams,
+) -> Result<Vec<Value>, Failure> {
     let mut items = Vec::new();
-    let mut params = ListParams::default().limit(PAGE_SIZE);
+    let mut params = params.clone().limit(PAGE_SIZE);
     loop {
         let request = Request::new(path)
             .list(&params)
