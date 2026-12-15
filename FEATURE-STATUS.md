@@ -21,8 +21,9 @@ a live-cluster certification or a promise of future features.
   are read from the API server instead of `kubectl get`. Command history still shows the equivalent kubectl
   command, marked API. Exec credential plugins (such as `aws eks get-token`) are run by Pesto with
   its usual timeout and cancel. Contexts that use an auth-provider, impersonation, a proxy or an
-  interactive plugin keep using kubectl. Everything else (YAML, logs, metrics, shells, changes)
-  still runs through kubectl.
+  interactive plugin keep using kubectl. Overview charts read node and pod usage from
+  `metrics.k8s.io` and calculate percentages from node allocatable resources. YAML, logs, shells
+  and changes still run through kubectl.
 
 ## Amazon EKS
 Pesto discovers EKS clusters in every region of an AWS account with its own signed AWS requests
