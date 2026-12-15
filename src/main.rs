@@ -460,10 +460,9 @@ struct App {
     browsers: Option<(Vec<browser::Browser>, Option<String>)>,
     /// The console waiting for the user to pick the console browser.
     browser_prompt: Option<dialogs::BrowserPrompt>,
-    /// The MFA code question open for a sign-in, and the code typed for that profile,
-    /// used by the next sign-in to it.
+    /// Only the current sign-in can open an MFA prompt or receive its reply.
+    mfa_requests: Option<std::sync::mpsc::Receiver<credentials::MfaRequest>>,
     mfa_prompt: Option<dialogs::MfaPrompt>,
-    mfa_code: Option<(String, zeroize::Zeroizing<String>)>,
     /// Debug pod deletion currently in flight.
     cleanup: Option<DebugPod>,
     /// Shells that ended while another cleanup was running; their pods wait here.
@@ -562,7 +561,7 @@ impl Default for App {
             browsers: None,
             browser_prompt: None,
             mfa_prompt: None,
-            mfa_code: None,
+            mfa_requests: None,
             debug_config: String::new(),
             cleanup: None,
             pending_cleanups: Vec::new(),
@@ -1739,10 +1738,14 @@ impl App {
         // The console waiting for a sign-in or a browser choice was for the cluster left.
         self.cloud.console_after = None;
         self.browser_prompt = None;
-        self.mfa_prompt = None;
-        self.mfa_code = None;
-        // A sign-in still waiting to open some other cluster must not pull the user back there.
-        if self.cloud.resume.as_ref().is_some_and(|r| *r != context) {
+        // Keep the reply channel only when opening the sign-in's own cluster.
+        if self.cloud.resume.as_deref() != Some(&context)
+            && (self.cloud.resume.is_some()
+                || self.mfa_prompt.is_some()
+                || self.mfa_requests.is_some())
+        {
+            self.mfa_prompt = None;
+            self.mfa_requests = None;
             self.cloud.resume = None;
             self.jobs.cancel(JobKind::is_sign_in);
             self.cloud.status = "Sign-in cancelled: another cluster was opened.".into();
@@ -2445,6 +2448,23 @@ mod tests {
         app.cloud.resume = Some("eks-prod".into());
         app.switch_cluster_state("eks-prod".into());
         assert_eq!(app.cloud.resume.as_deref(), Some("eks-prod"));
+    }
+    #[test]
+    fn switching_away_disconnects_the_pending_mfa_request() {
+        let mut app = App::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.mfa_requests = Some(rx);
+        app.cloud.resume = Some("eks-prod".into());
+        app.switch_cluster_state("eks-prod".into());
+        assert!(app.mfa_requests.is_some());
+        app.switch_cluster_state("kind-dev".into());
+        let (reply, _) = std::sync::mpsc::channel();
+        assert!(tx
+            .send(credentials::MfaRequest {
+                serial: "device".into(),
+                reply
+            })
+            .is_err());
     }
     #[test]
     fn an_aws_context_without_its_session_waits_for_sign_in() {
