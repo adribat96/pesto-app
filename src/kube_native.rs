@@ -1,4 +1,4 @@
-//! Resource-page and namespace lists over the Kubernetes API instead of `kubectl get`
+//! Resource-page, namespace and inspector pod lists over the Kubernetes API instead of `kubectl get`
 //! (issue #3, first slice; see docs/design/native-kube-client.md).
 //!
 //! [`prepare`] runs on the UI thread and decides whether a [`KubeOp`] can be answered
@@ -10,7 +10,7 @@
 //! [`backend::run_plugin`], never by kube, so they keep the app's timeout, cancellation and
 //! process-group stop, get the context's in-memory AWS session, and their environment never
 //! reaches an error message. kube only ever sees the resulting token or client certificate.
-use crate::backend::{self, AwsEnv, ALL_NAMESPACES};
+use crate::backend::{self, AwsEnv, ListSelector, ALL_NAMESPACES};
 use crate::kube_op::KubeOp;
 use base64::Engine as _;
 use kube::config::{ExecConfig, ExecInteractiveMode, KubeConfigOptions, Kubeconfig};
@@ -102,6 +102,7 @@ pub struct Prepared {
     /// Identifies the plugin and its inputs, for the credential cache.
     cache_key: String,
     path: String,
+    params: ListParams,
     kind: &'static str,
     api_version: &'static str,
     /// [`REQUEST_TIMEOUT`]; shorter in tests.
@@ -110,13 +111,23 @@ pub struct Prepared {
 impl Prepared {
     /// `GET <path>`, for the history tooltip.
     pub fn request_line(&self) -> String {
+        if self.params.label_selector.is_some() || self.params.field_selector.is_some() {
+            if let Ok(request) = Request::new(&self.path).list(&self.params) {
+                return format!("GET {}", request.uri());
+            }
+        }
         format!("GET {}", self.path)
     }
 }
 
 /// Whether `op` can be answered through the API, and if not, why kubectl must answer it.
 pub fn prepare(op: &KubeOp) -> Result<Prepared, String> {
-    let KubeOp::List { target, resource } = op else {
+    let KubeOp::List {
+        target,
+        resource,
+        selector,
+    } = op
+    else {
         return Err("only lists are read through the API so far".into());
     };
     let &(_, prefix, kind, namespaced) =
@@ -193,7 +204,14 @@ pub fn prepare(op: &KubeOp) -> Result<Prepared, String> {
         .strip_prefix("/apis/")
         .or_else(|| prefix.strip_prefix("/api/"))
         .unwrap_or(prefix);
+    let params = ListParams::default();
+    let params = match selector {
+        Some(ListSelector::Labels(s)) => params.labels(s),
+        Some(ListSelector::Fields(s)) => params.fields(s),
+        None => params,
+    };
     Ok(Prepared {
+        params,
         cache_key: format!("{}\u{0}{context}\u{0}{exec:?}", target.config),
         kubeconfig,
         context,
@@ -350,7 +368,7 @@ impl Prepared {
         let rt = runtime().map_err(Failure::Other)?;
         let work = async {
             let mut items = Vec::new();
-            let mut params = ListParams::default().limit(PAGE_SIZE);
+            let mut params = self.params.clone().limit(PAGE_SIZE);
             loop {
                 let request = Request::new(&self.path)
                     .list(&params)

@@ -1379,12 +1379,18 @@ pub fn demo(resource: &str) -> Vec<Value> {
         })
         .collect()
 }
+/// The same selector is sent as a kubectl flag or a Kubernetes list parameter.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ListSelector {
+    Labels(String),
+    Fields(String),
+}
 /// Which pods belong to a resource: the namespace to list in (empty for every namespace)
-/// and the `get pods` flags that narrow it.
+/// and the selector that narrows it.
 #[derive(Debug, PartialEq)]
 pub struct PodQuery {
     pub namespace: String,
-    pub filter: Vec<String>,
+    pub selector: Option<ListSelector>,
 }
 /// Kinds whose inspector lists the pods that belong to them.
 pub fn has_pods(resource: &str) -> bool {
@@ -1405,25 +1411,28 @@ pub fn has_pods(resource: &str) -> bool {
 pub fn pod_query(resource: &str, v: &Value) -> Result<PodQuery, String> {
     let name = v["metadata"]["name"].as_str().unwrap_or_default();
     let own = v["metadata"]["namespace"].as_str().unwrap_or_default();
-    let query = |namespace: &str, filter: String| PodQuery {
+    let query = |namespace: &str, selector| PodQuery {
         namespace: namespace.to_owned(),
-        filter: vec![filter],
+        selector: Some(selector),
     };
     match resource {
         "namespaces" => Ok(PodQuery {
             namespace: name.to_owned(),
-            filter: vec![],
+            selector: None,
         }),
-        "nodes" => Ok(query("", format!("--field-selector=spec.nodeName={name}"))),
+        "nodes" => Ok(query(
+            "",
+            ListSelector::Fields(format!("spec.nodeName={name}")),
+        )),
         // A service selects with a plain label map; a missing or empty one selects nothing.
         "services" => match label_selector(&v["spec"]["selector"], &Value::Null) {
-            Some(s) => Ok(query(own, format!("--selector={s}"))),
+            Some(s) => Ok(query(own, ListSelector::Labels(s))),
             None => Err("This service has no pod selector, so no pods belong to it.".into()),
         },
         _ if has_pods(resource) => {
             let selector = &v["spec"]["selector"];
             match label_selector(&selector["matchLabels"], &selector["matchExpressions"]) {
-                Some(s) => Ok(query(own, format!("--selector={s}"))),
+                Some(s) => Ok(query(own, ListSelector::Labels(s))),
                 None => Err("This resource has no pod selector.".into()),
             }
         }
@@ -1468,7 +1477,7 @@ pub(crate) mod tests {
             pod_query("namespaces", &ns).unwrap(),
             PodQuery {
                 namespace: "web".into(),
-                filter: vec![]
+                selector: None
             }
         );
         let node = json!({"metadata":{"name":"worker-01"}});
@@ -1476,7 +1485,7 @@ pub(crate) mod tests {
             pod_query("nodes", &node).unwrap(),
             PodQuery {
                 namespace: String::new(),
-                filter: vec!["--field-selector=spec.nodeName=worker-01".into()]
+                selector: Some(ListSelector::Fields("spec.nodeName=worker-01".into()))
             }
         );
         let deploy = json!({"metadata":{"name":"api","namespace":"web"},"spec":{"selector":{
@@ -1489,14 +1498,14 @@ pub(crate) mod tests {
             pod_query("deployments", &deploy).unwrap(),
             PodQuery {
                 namespace: "web".into(),
-                filter: vec!["--selector=app=api,tier in (a,b),!canary".into()]
+                selector: Some(ListSelector::Labels("app=api,tier in (a,b),!canary".into()))
             }
         );
         let svc =
             json!({"metadata":{"name":"api","namespace":"web"},"spec":{"selector":{"app":"api"}}});
         assert_eq!(
-            pod_query("services", &svc).unwrap().filter,
-            ["--selector=app=api"]
+            pod_query("services", &svc).unwrap().selector,
+            Some(ListSelector::Labels("app=api".into()))
         );
     }
     #[test]
