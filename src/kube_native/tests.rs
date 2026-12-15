@@ -353,6 +353,33 @@ fn an_aws_session_change_drops_cached_tokens() {
 }
 
 #[test]
+fn missing_aws_shows_the_pesto_hint_only_for_aws_cli_contexts() {
+    let dir = Dir::new("missing-aws");
+    let plugin = dir.0.join("aws");
+    let config = kubeconfig(
+        &dir,
+        "http://127.0.0.1:9",
+        &exec_user(plugin.to_str().unwrap(), ""),
+    );
+    let op = list(&config, "web", "pods");
+    let mut app = app_on(&config);
+    let hint = "Use Pesto credentials";
+    let missing = run(&op).unwrap_err();
+    app.job_failed(crate::JobKind::Resources, missing.clone());
+    assert!(!app.message.contains(hint));
+
+    app.cloud.aws_cli_contexts.push("dev".into());
+    app.job_failed(crate::JobKind::Resources, missing);
+    assert!(app.message.contains(hint), "{}", app.message);
+
+    // An installed CLI can still fail for reasons unrelated to installation.
+    dir.script("aws", "echo 'SSO session expired' >&2\nexit 1");
+    app.job_failed(crate::JobKind::Resources, run(&op).unwrap_err());
+    assert!(app.message.contains("SSO session expired"));
+    assert!(!app.message.contains(hint));
+}
+
+#[test]
 fn plugin_failures_never_show_its_environment() {
     let dir = Dir::new("exec-fail");
     let plugin = dir.script("plugin", "echo 'SSO session expired' >&2\nexit 255");
