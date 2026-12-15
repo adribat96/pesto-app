@@ -418,6 +418,7 @@ struct App {
     message_is_error: bool,
     toasts: Vec<Toast>,
     toast_seq: u64,
+    preview_error_toast: Option<u64>,
     palette: palette::Palette,
     /// Navigation rail shows labels beside its icons.
     rail_expanded: bool,
@@ -532,6 +533,7 @@ impl Default for App {
             message_is_error: false,
             toasts: Vec::new(),
             toast_seq: 0,
+            preview_error_toast: None,
             palette: palette::Palette::default(),
             rail_expanded: args.iter().any(|a| a == "--rail-expanded"),
             health: None,
@@ -717,7 +719,8 @@ impl App {
     fn toast(&mut self, text: String, error: bool) {
         // Repeating the newest message refreshes it instead of stacking a copy.
         if let Some(last) = self.toasts.last_mut() {
-            if last.text == text && last.error == error {
+            if Some(last.id) != self.preview_error_toast && last.text == text && last.error == error
+            {
                 last.born = Instant::now();
                 return;
             }
@@ -968,7 +971,7 @@ impl App {
         self.rows.clear();
         self.visible.clear();
         self.detail.clear();
-        self.diff.clear();
+        self.invalidate_preview();
         if page == Page::Cloud {
             self.cloud.load_profiles();
         }
@@ -1084,6 +1087,9 @@ impl App {
             _ => {}
         }
         self.fail(format!("{}: {}", kind.label(), error.trim()));
+        if kind == JobKind::Diff {
+            self.preview_error_toast = Some(self.toast_seq);
+        }
     }
     fn job_done(&mut self, kind: JobKind, s: String) {
         match kind {
@@ -1270,6 +1276,7 @@ impl App {
                 Err(e) => self.fail(format!("Invalid Helm response: {e}")),
             },
             JobKind::Detail => {
+                self.invalidate_preview();
                 self.detail = s;
                 self.detail_loading = false;
                 if self.detail_tab == Tab::Visual {
@@ -1386,7 +1393,7 @@ impl App {
         self.detail_loading = false;
         self.detail_error.clear();
         self.detail.clear();
-        self.diff.clear();
+        self.invalidate_preview();
         self.pod_list.clear();
         self.pod_list_loading = false;
         self.pod_list_error.clear();
@@ -1448,10 +1455,23 @@ impl App {
         self.select_page(Page::Resource("pods"));
         self.open_detail(pod);
     }
+    fn invalidate_preview(&mut self) {
+        self.diff.clear();
+        if let Some(id) = self.preview_error_toast.take() {
+            self.toasts.retain(|toast| toast.id != id);
+            // A newer toast or routine status owns the message now.
+            if self.toast_seq == id && self.message_is_error {
+                self.note("");
+            }
+        }
+        // Dropping the job's receiver also discards any result awaiting the next poll.
+        self.jobs.cancel(|kind| kind == JobKind::Diff);
+    }
     fn fetch_yaml(&mut self) {
         self.detail_loading = false;
         self.detail_error.clear();
         if self.demo {
+            self.invalidate_preview();
             self.detail = serde_json::to_string_pretty(&self.selected).unwrap_or_default();
             return;
         }
@@ -1703,7 +1723,7 @@ impl App {
         self.rows.clear();
         self.visible.clear();
         self.detail.clear();
-        self.diff.clear();
+        self.invalidate_preview();
         self.log_filter.clear();
         self.logs.clear();
         self.log_revision = self.log_revision.wrapping_add(1);
