@@ -1071,7 +1071,16 @@ impl App {
             JobKind::CloudConnect => self.cloud.pending = None,
             JobKind::InstallTools => self.tools = tools::status(),
             JobKind::Diff => self.diff = error.trim().to_owned(),
-            JobKind::Cleanup => self.finish_cleanup(false),
+            JobKind::Cleanup => {
+                if let Some(pod) = self.finish_cleanup() {
+                    error = format!(
+                        "Check {DEBUG_NAMESPACE}/{} in context {} for manual cleanup.\n{}",
+                        pod.name,
+                        pod.context,
+                        error.trim()
+                    );
+                }
+            }
             JobKind::Detail => {
                 self.detail_loading = false;
                 self.detail_error = error.trim().to_owned();
@@ -1304,11 +1313,7 @@ impl App {
             JobKind::NodeMetrics => self.usage.nodes_answered(Ok(&s)),
             JobKind::PodMetrics => self.usage.pods_answered(Ok(&s)),
             JobKind::Cleanup => {
-                if self.cleanup.is_none() {
-                    return;
-                }
-                self.finish_cleanup(true);
-                if !s.trim().is_empty() {
+                if self.finish_cleanup().is_some() && !s.trim().is_empty() {
                     self.say("Node debug pod removed.");
                 }
             }
@@ -1650,12 +1655,11 @@ impl App {
         );
         self.cleanup = Some(pod);
     }
-    /// Ends one cleanup and, on success, starts one that was waiting for its turn.
-    fn finish_cleanup(&mut self, next: bool) {
-        self.cleanup = None;
-        if next {
-            self.start_next_cleanup();
-        }
+    /// Each deletion is independent. Return the finished target for error reporting.
+    fn finish_cleanup(&mut self) -> Option<DebugPod> {
+        let finished = self.cleanup.take()?;
+        self.start_next_cleanup();
+        Some(finished)
     }
     fn start_forward(&mut self) {
         if self.demo {
@@ -1995,6 +1999,10 @@ impl Drop for App {
         {
             self.settings.window_size = Some(self.window_size);
             let _ = self.settings.save_to(&self.settings_path);
+        }
+        // A test may unwind with synthetic cleanup targets still queued.
+        if cfg!(test) {
+            return;
         }
         // Stop the shell before deleting its debug pod; fields would otherwise drop after this.
         let mut targets: Vec<DebugPod> = self.take_debug_pod().into_iter().collect();
@@ -2482,10 +2490,45 @@ mod tests {
             "the running cleanup is untouched"
         );
         assert_eq!(app.pending_cleanups, vec![waiting]);
-        // Keep Drop from running kubectl against these made-up clusters.
-        app.cleanup = None;
-        app.pending_cleanups.clear();
     }
+    #[test]
+    fn failed_debug_cleanup_advances_the_queue_and_keeps_the_error_visible() {
+        let mut app = App::default();
+        let failed = DebugPod {
+            name: "node-debugger-node-1-aaaaa".into(),
+            context: "first-cluster".into(),
+            config: "/first".into(),
+            aws: AwsEnv::default(),
+        };
+        let waiting = DebugPod {
+            name: "node-debugger-node-2-bbbbb".into(),
+            context: "second-cluster".into(),
+            config: "/second".into(),
+            aws: AwsEnv::default(),
+        };
+        app.cleanup = Some(failed.clone());
+        app.pending_cleanups.push(waiting.clone());
+        app.job_failed(JobKind::Cleanup, "Forbidden".into());
+        assert_eq!(app.cleanup.as_ref(), Some(&waiting));
+        assert!(app.pending_cleanups.is_empty());
+        assert_eq!(app.jobs.history().len(), 1);
+        assert_eq!(app.jobs.history()[0].args, waiting.delete_args());
+
+        let start = Instant::now();
+        while app.jobs.running(JobKind::Cleanup) && start.elapsed() < Duration::from_secs(5) {
+            app.poll();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(app.cleanup.is_none());
+        assert_eq!(app.jobs.history().len(), 1);
+        assert_eq!(app.jobs.history()[0].status, jobs::CommandStatus::Ok);
+        assert!(app.toasts.iter().any(|t| t.error
+            && t.text.contains(&failed.name)
+            && t.text.contains(&failed.context)
+            && t.text.contains(DEBUG_NAMESPACE)
+            && t.text.contains("Forbidden")));
+    }
+
     #[test]
     fn debug_cleanup_deletes_only_the_announced_pod_in_the_shells_cluster() {
         let pod = DebugPod {
